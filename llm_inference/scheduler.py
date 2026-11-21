@@ -84,14 +84,15 @@ class Scheduler:
         self,
         max_active_requests,
         max_batch_input_tokens,
+        max_model_len,
     ):
         self.max_active_requests = max_active_requests
         self.max_batch_input_tokens = max_batch_input_tokens
-
-        #已有的request列表
+        self.max_model_len = max_model_len
+        # 已有的request列表
         self._requests: dict[str, Request] = {}
 
-        self._waiting: deque[str] = deque() # 尚未参与调度、尚未占用并发名额的请求
+        self._waiting: deque[str] = deque()  # 尚未参与调度、尚未占用并发名额的请求
         self._active: deque[str] = deque()  # 已经参与调度、占用并发名额、尚未结束的请求
 
         self._inflight_plan: BatchPlan | None = None  # 本轮模型执行批次
@@ -139,7 +140,7 @@ class Scheduler:
             if len(selected) >= self.max_batch_input_tokens:
                 # 每个decode请求只有一个token需要计算
                 break
-            
+
             req = self._requests[request_id]
 
             if req.status is not RequestStatus.ACTIVE:
@@ -299,6 +300,11 @@ class Scheduler:
             if req.num_generated_tokens >= req.max_new_tokens:
                 req.status = RequestStatus.FINISHED
                 req.finish_reason = "max_new_tokens"
+                self._active.remove(req.request_id)
+                finished_ids.append(req.request_id)
+            elif req.num_generated_tokens >= self.max_model_len:
+                req.status = RequestStatus.FINISHED
+                req.finish_reason = "max_context_len"
                 self._active.remove(req.request_id)
                 finished_ids.append(req.request_id)
         for item in plan.items:
