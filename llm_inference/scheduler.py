@@ -45,11 +45,11 @@ class RequestStatus(Enum):
 class Request:
     request_id: str
 
-    token_ids: list[int]  # prompt + 已生成的token
+    token_ids: list[int]  # prompt + 已生成的token(随着推理由Scheduler.update更新)
     prompt_len: int  # prompt=token_ids[:prompt_len]
     max_new_tokens: int
 
-    num_computed_tokens: int = 0
+    num_computed_tokens: int = 0 #经过计算KVcache的token
 
     status: RequestStatus = RequestStatus.WAITING
     finish_reason: str | None = None
@@ -249,6 +249,8 @@ class Scheduler:
             raise ValueError("max_new_tokens 不能为负数")
         if max_new_tokens > 0 and len(prompt_token_ids) > self.max_batch_input_tokens:
             raise ValueError("prompt 超过本轮输入预算，当前不支持分块 prefill")
+        if max_new_tokens > 0 and len(prompt_token_ids) > self.max_model_len:
+            raise ValueError("prompt 超过模型上下文上限")
         req = Request(
             request_id=request_id,
             token_ids=list(prompt_token_ids),
@@ -302,7 +304,7 @@ class Scheduler:
                 req.finish_reason = "max_new_tokens"
                 self._active.remove(req.request_id)
                 finished_ids.append(req.request_id)
-            elif req.num_generated_tokens >= self.max_model_len:
+            elif req.num_computed_tokens >= self.max_model_len:
                 req.status = RequestStatus.FINISHED
                 req.finish_reason = "max_context_len"
                 self._active.remove(req.request_id)

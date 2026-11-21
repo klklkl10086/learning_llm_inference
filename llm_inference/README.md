@@ -11,18 +11,5 @@
 完整模型前向结束后，统一调用 `advance()` 推进一次 `length`。
 缓存不保存 token 序列，decode 的 token 显式传入 `model.decode_batch(token_ids, caches)`。
 
-调度器与执行器可以这样接通：
-
-```python
-while (plan := scheduler.schedule()) is not None:
-    requests = {
-        item.request_id: scheduler.get_request(item.request_id)
-        for item in plan.items
-    }
-    sampled_tokens = runner.execute(plan, requests)
-    finished_ids = scheduler.update(plan.batch_id, sampled_tokens)
-    runner.release(finished_ids)
-```
-
 当前采用逐请求的连续缓存。后续分页时，可将 `KVCache` 内部改成请求的 block table，
 实际 K/V 张量由全局缓存池持有，一个请求关联多个物理 block。
