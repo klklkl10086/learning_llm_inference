@@ -3,7 +3,8 @@
 #include <cstring>
 #include <cstdlib>
 #include <stdio.h>
-#include<cuda_runtime.h>
+#include <cuda_runtime.h>
+#include <iostream>
 #define A(i,j) a[(i)*n+(j)]
 
 void random_matrix(int m,int n,float*a)
@@ -122,17 +123,18 @@ int main()
     cudaMemcpy(matrix_A_device,matrix_A_host,mem_size_A,cudaMemcpyHostToDevice);
     cudaMemcpy(matrix_B_device,matrix_B_host,mem_size_B,cudaMemcpyHostToDevice);
 
-    sgemm_shared(matrix_A_host,matrix_B_host,matrix_C_host_cpu_calc,m,n,k);
+    cpu_sgemm(matrix_A_host,matrix_B_host,matrix_C_host_cpu_calc,m,n,k);
 
     constexpr int BLOCK = 16;
     dim3 block(BLOCK,BLOCK);
     dim3 grid((n+BLOCK-1)/BLOCK,(m+BLOCK-1)/BLOCK);
-    cuda_sgemm<<<grid,block>>>(matrix_A_device,matrix_B_device,matrix_C_device,m,n,k);
+    sgemm_shared<BLOCK><<<grid,block>>>(matrix_A_device,matrix_B_device,matrix_C_device,m,n,k);
 
     cudaMemcpy(matrix_C_host_gpu_calc,matrix_C_device,mem_size_C,cudaMemcpyDeviceToHost);
 
     float diff = check(m,n,matrix_C_host_cpu_calc,matrix_C_host_gpu_calc);
 
+    std::cout<<diff<<std::endl;
     free(matrix_A_host);
     free(matrix_B_host);
     free(matrix_C_host_cpu_calc);
