@@ -82,7 +82,7 @@ print(chars[next_token_id])
 logits = model.decode_batch([next_token_id], caches)
 ```
 
-之后把这个已加载权重的 model 传给 ModelRunner。仅调用 LiteGPT(config) 仍是随机初始化，不会自动寻找 checkpoint。字符不在本次词表中时，需要换提示或后续扩展 tokenizer。
+可以把这个已加载权重的模型传给 [Engine](../llm_inference/README.md#使用训练权重运行-engine)，执行多请求的批量生成。若只调用 `LiteGPT(config)`，得到的是随机初始化模型。字符不在本次词表中时，需要换提示或后续扩展 tokenizer。
 
 训练完成后脚本会检查严格权重加载、普通版与主线的 prefill 和五轮 decode logits，以及异长批量与独立执行的贪心 token 是否一致。当前训练没有加入 EOS 特殊 token，推理结束条件由生成上限和上下文上限控制。
 

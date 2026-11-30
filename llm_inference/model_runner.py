@@ -1,7 +1,10 @@
 import torch
 
-from .model import LiteGPT, KVCache
+from .model import LiteGPT
 from .scheduler import BatchKind, BatchPlan, Request
+from .contiguous import KVCache
+from .cache_protocol import CacheFactory, RequestKVCache
+from functools import partial
 
 
 class ModelRunner:
@@ -9,13 +12,22 @@ class ModelRunner:
         self,
         model: LiteGPT,
         pad_token_id: int = 0,
+        cache_factory: CacheFactory | None = None,
     ):
         self.model = model.eval()
         self.pad_token_id = pad_token_id
 
-        #一个请求对应一个KVCache
-        self._caches: dict[str, KVCache] = {}
-        
+        # 一个请求对应一个KVCache
+        self._make_cache = (
+            cache_factory
+            if cache_factory is not None
+            else partial(
+                KVCache,
+                num_layers=len(model.trans),
+                capacity=model.config["max_seq_len"],
+            )
+        )
+        self._caches: dict[str, RequestKVCache] = {}
 
     @torch.inference_mode()
     def execute(
@@ -45,25 +57,34 @@ class ModelRunner:
         }
 
     def _execute_prefill(
-        self,
-        plan: BatchPlan,
-        requests: dict[str, Request],
+        self, plan: BatchPlan, requests: dict[str, Request]
     ) -> torch.Tensor:
-        # 本次需要计算的token
+        # 构造本次需要计算的token
         prompts = [
             requests[item.request_id].token_ids[
                 item.start_pos : item.start_pos + item.num_tokens
             ]
             for item in plan.items
         ]
+        # 初始化kvcache
+        caches: list[RequestKVCache] = []
+        try:
+            for prompt in prompts:
+                cache = self._make_cache()
+                caches.append(cache)
+                cache.reserve(len(prompt))
 
-        logits, caches = self.model.prefill_batch(
-            prompts,
-            pad_token_id=self.pad_token_id,
-        )
+            # 进行计算
+            logits, caches = self.model.prefill_batch(
+                prompts, pad_token_id=self.pad_token_id, caches=caches
+            )
+        except Exception:
+            for cache in caches:
+                cache.release()
+            raise
 
         for item, cache in zip(plan.items, caches):
-            self._caches[item.request_id] = cache #按照请求编号保存KVcache
+            self._caches[item.request_id] = cache  # 按照请求编号保存KVcache
 
         # [B, vocab_size]
         return logits
@@ -73,11 +94,11 @@ class ModelRunner:
         plan: BatchPlan,
         requests: dict[str, Request],
     ) -> torch.Tensor:
-        caches: list[KVCache] = [] #每一个请求的KVcache
+        caches: list[RequestKVCache] = []  # 每一个请求的KVcache
         input_token_ids: list[int] = []
 
         for item in plan.items:
-            cache = self._caches[item.request_id] #取出历史记录保存的KVCache
+            cache = self._caches[item.request_id]  # 取出历史记录保存的KVCache
 
             # 模型缓存的位置必须与计划的输入位置对应。
             if cache.length != item.start_pos:
@@ -88,12 +109,11 @@ class ModelRunner:
             # 当前计划每请求只有一个 decode token。
             if item.num_tokens != 1:
                 raise ValueError("decode 每请求应恰有一个输入 token")
-            input_token_ids.append(
-                requests[item.request_id].token_ids[item.start_pos]
-            )
+            input_token_ids.append(requests[item.request_id].token_ids[item.start_pos])
             caches.append(cache)
+        for item, cache in zip(plan.items, caches):
+            cache.reserve(item.start_pos + item.num_tokens)
 
-        # 运行过程中修改caches
         logits = self.model.decode_batch(input_token_ids, caches)
 
         # [B, 1, vocab_size] -> [B, vocab_size]
@@ -104,4 +124,6 @@ class ModelRunner:
         finished_ids: tuple[str, ...],
     ) -> None:
         for request_id in finished_ids:
-            self._caches.pop(request_id, None)
+            cache = self._caches.pop(request_id, None)
+            if cache is not None:
+                cache.release()

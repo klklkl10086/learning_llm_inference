@@ -1,6 +1,6 @@
 # 06 分页缓存
 
-先完成 [05 调度](../05_scheduler/README.md) 与 [07 最小引擎](../07_inference_engine/README.md) 的执行循环，再在同一个 [llm_inference](../llm_inference/README.md) 系统中替换缓存布局。编号保留为学习专题标识。
+[最小引擎](../llm_inference/README.md) 已支持完整 prefill、逐 token decode 和结束回收。当前每个请求默认按模型上下文上限预分配连续 KV，decode 再把本批历史 KV 补齐到临时张量。这是后续替换缓存布局的对照基线。
 
 ## 接入顺序
 
@@ -13,6 +13,6 @@
 
 未来缓存管理器放入主线，负责块分配、映射和释放。Scheduler 根据可用资源做选择，ModelRunner 准备映射，模型执行张量读写。具体边界见[系统设计](../docs/ARCHITECTURE.md)。
 
-完成标准：与连续缓存使用相同权重和输入时输出接近；块边界上的写入正确；结束和取消后能回收资源；共享块不会提前释放。
+第一阶段验证同权重、同输入的 logits、跨块读写和请求结束后的块复用。用 gather 恢复连续序列时单独记录拷贝成本。实现取消和前缀共享后，再检查取消回收和共享块的引用计数。
 
 参考资料：[PagedAttention 论文](https://arxiv.org/abs/2309.06180)、[nano-vLLM 块管理源码](https://github.com/GeeeekExplorer/nano-vllm/blob/main/nanovllm/engine/block_manager.py)、[vLLM 前缀缓存设计](https://docs.vllm.ai/en/latest/design/prefix_caching/)。

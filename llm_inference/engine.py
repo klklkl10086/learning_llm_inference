@@ -2,7 +2,7 @@ import torch
 from .model_runner import ModelRunner
 from .scheduler import BatchKind, BatchPlan, Request, Scheduler, RequestStatus
 from .model import LiteGPT
-
+from .cache_protocol import CacheFactory
 
 class Engine:
 
@@ -12,13 +12,16 @@ class Engine:
         max_active_requests: int,
         max_batch_input_tokens: int,
         pad_token_id: int = 0,
+        cache_factory: CacheFactory | None = None,
     ):
         self.scheduler = Scheduler(
             max_active_requests=max_active_requests,
             max_batch_input_tokens=max_batch_input_tokens,
             max_model_len=model.config["max_seq_len"],
         )
-        self.runner = ModelRunner(model, pad_token_id=pad_token_id)
+        self.runner = ModelRunner(
+            model, pad_token_id=pad_token_id, cache_factory=cache_factory
+        )
         self._requests: dict[str, Request] = {}
 
     def add_request(

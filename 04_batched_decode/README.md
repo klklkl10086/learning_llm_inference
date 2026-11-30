@@ -16,7 +16,7 @@
 
 主线模型在 prefill 时直接建立各请求最终使用的缓存，并仅为每个 prompt 最后一个有效位置计算 logits。普通版保留完整前向，便于逐位置、逐请求比较。
 
-## 请求与模型状态
+## 04 对照版的请求与模型状态
 
 `RequestState.token_ids` 包含 prompt 与已追加的生成 token，`cached_len` 是已经经过模型并写入 KV 的 token 数。prefill 最后一个有效位置的 logits 预测第一个新 token；调用 `append_token` 后，这个 token 成为 `pending_token`，到下一轮前向才写入 KV。
 
@@ -37,4 +37,4 @@ python -B benchmark_decode_batch.py --device cuda --prompt-lens 32,64,96,128 --d
 
 现有 benchmark 逐请求 prefill，再使用预设后续 token 比较 decode；不包括采样、调度、排队或端到端首 token 延迟。它报告 logits 对照、耗时、KV 已分配与有效空间、decode 额外峰值显存。性能结论的输入与测量口径见[实验记录](../docs/EXPERIMENT_LOG.md)。
 
-下一步把主线模型接入 [05 调度](../05_scheduler/README.md) 和 [07 最小引擎](../07_inference_engine/README.md)。
+主线已接入 [Engine](../llm_inference/README.md)。主线的 `Request` 保存 token 序列，`KVCache` 只保存各层 K/V，decode 使用 `decode_batch(input_token_ids, caches)`。这一接口与上面的 04 对照版分开演进。

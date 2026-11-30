@@ -8,45 +8,8 @@ import math
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
-
-
-class KVCache:
-    """一个请求的所有层 KV,length只在完整模型前向结束后推进。"""
-
-    def __init__(self, num_layers: int, capacity: int):
-        self.keys: list[torch.Tensor | None] = [None] * num_layers
-        self.values: list[torch.Tensor | None] = [None] * num_layers
-        self.capacity = capacity
-        self.length = 0 #缓存当前已有多少个token的有效 KV
-
-    def write(self, layer_idx, start_pos, k_new, v_new):
-        """写入指定层的新KV不改变整个请求的缓存长度。"""
-        end_pos = start_pos + k_new.size(-2)
-        if end_pos > self.capacity:
-            raise ValueError("KV cache 容量不足")
-
-        if self.keys[layer_idx] is None:
-            # 首次写入时按实际 K/V 的设备、dtype 分配，兼容 autocast。
-            B, H, _, D = k_new.shape
-            self.keys[layer_idx] = k_new.new_empty(B, H, self.capacity, D) #分配空间
-            self.values[layer_idx] = v_new.new_empty(B, H, self.capacity, D)
-
-        self.keys[layer_idx][:, :, start_pos:end_pos, :].copy_(k_new)
-        self.values[layer_idx][:, :, start_pos:end_pos, :].copy_(v_new)
-
-    def get_layer(self, layer_idx, end_pos):
-        """读取指定层的KVcache缓存,包含刚生成的"""
-        return (
-            self.keys[layer_idx][:, :, :end_pos, :],
-            self.values[layer_idx][:, :, :end_pos, :],
-        )
-
-    def advance(self, num_tokens: int):
-        """更新length"""
-        if self.length + num_tokens > self.capacity:
-            raise ValueError("KV cache 容量不足")
-        self.length += num_tokens
-
+from .contiguous import KVCache
+from .cache_protocol import RequestKVCache
 
 class RotaryEmbedding(nn.Module):
     def __init__(self, head_dim, max_seq_len, base=10000.0):
@@ -167,9 +130,7 @@ class CasualSelfAttention(nn.Module):
 
         # 每个请求持有一个 KVCache，本层写入同一个逻辑位置。
         for b, cache in enumerate(caches):
-            cache.write(
-                layer_idx, cache.length, K_new[b : b + 1], V_new[b : b + 1]
-            )
+            cache.write(layer_idx, cache.length, K_new[b : b + 1], V_new[b : b + 1])
 
         # 公共 length 尚未提交，读取范围需包括本轮新写入的 token。
         lengths = [cache.length + T for cache in caches]
@@ -263,7 +224,7 @@ class LiteGPT(nn.Module):
                 nn.init.zeros_(module.bias)
 
     @torch.no_grad()
-    def prefill_batch(self, prompts, pad_token_id=0, max_new_tokens=None):
+    def prefill_batch(self, prompts, pad_token_id=0, max_new_tokens=None,caches = None):
         """
         prompts: [[token_id, ...], [token_id, ...], ...]多请求
         max_new_tokens: 可选的逐请求生成上限；缺省时缓存容量为 max_seq_len。
@@ -281,26 +242,24 @@ class LiteGPT(nn.Module):
             raise ValueError("pad_token_id 必须是有效的 token ID")
 
         device = self.token_embedding.weight.device
-        lengths = [len(ids) for ids in prompts] # batch内不同请求的长度可能不同
+        lengths = [len(ids) for ids in prompts]  # batch内不同请求的长度可能不同
         batch_size = len(prompts)
         max_len = max(lengths)
         max_seq_len = self.config["max_seq_len"]
-
-        if max_new_tokens is None:
-            capacities = [max_seq_len] * batch_size
-        else:
-            if isinstance(max_new_tokens, int) and max_new_tokens>=0:
-                max_new_tokens = [max_new_tokens] * batch_size
+        
+        if caches is None:#连续内存管理
+            if max_new_tokens is None:
+                capacities = [max_seq_len] * batch_size
+            elif isinstance(max_new_tokens,int) and max_new_tokens >=0:
+                capacities = [
+                    min(max_seq_len,length + max_new_tokens)
+                    for length in lengths
+                ]
             else:
-                raise ValueError(
-                    "max_new_tokens应为非负整数或与请求等长的非负整数序列"
-                )
-            
-            capacities = [
-                min(max_seq_len, length + n)
-                for length, n in zip(lengths, max_new_tokens)
-            ]
+                raise ValueError("max_new_tokens 应为非负整数")
 
+            caches = [KVCache(len(self.trans),capacity) for capacity in capacities]
+        
         input_ids = torch.full(  # 填充至等长batch
             (batch_size, max_len),
             fill_value=pad_token_id,
@@ -315,8 +274,6 @@ class LiteGPT(nn.Module):
 
         positions = torch.arange(max_len, device=device)
         x = self.drop(self.token_embedding(input_ids))
-        #创建KVCache缓存
-        caches = [KVCache(len(self.trans), capacity) for capacity in capacities]
         for layer_idx, block in enumerate(self.trans):
             x = block.prefill_batch(x, positions, lengths, caches, layer_idx)
 
@@ -334,7 +291,7 @@ class LiteGPT(nn.Module):
     def decode_batch(
         self,
         input_token_ids: list[int],
-        caches: list[KVCache],
+        caches: list[RequestKVCache],
     ):
         if not caches or len(input_token_ids) != len(caches):
             raise ValueError("每个输入 token 必须对应一个 KVCache")
@@ -343,7 +300,7 @@ class LiteGPT(nn.Module):
         if len({id(cache) for cache in caches}) != len(caches):
             raise ValueError("同一批次不能重复使用一个请求的 KVCache")
         for cache in caches:
-            if len(cache.keys) != len(self.trans):
+            if cache.num_layers != len(self.trans):
                 raise ValueError("缓存层数与模型不一致")
 
             if cache.length >= self.config["max_seq_len"]:
@@ -363,7 +320,9 @@ class LiteGPT(nn.Module):
             input_token_ids,
             dtype=torch.long,
             device=device,
-        )[:, None]  # [B,1]由于每次只decode一个token
+        )[
+            :, None
+        ]  # [B,1]由于每次只decode一个token
 
         x = self.drop(self.token_embedding(input_ids))
 
