@@ -145,9 +145,7 @@ class CasualSelfAttention(nn.Module):
 
         for b, cache in enumerate(caches):
             n = lengths[b]
-            k, v = cache.get_layer(layer_idx, n)
-            K[b, :, :n] = k[0]
-            V[b, :, :n] = v[0]
+            cache.copy_layer_to(layer_idx, n,K[b,:,:,:],V[b,:,:,:])
 
         score = Q @ K.transpose(-2, -1) / math.sqrt(D)  # [B,H,1,Lmax]
         valid = (

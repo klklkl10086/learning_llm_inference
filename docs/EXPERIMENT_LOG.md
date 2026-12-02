@@ -61,6 +61,137 @@
 - 生成样例仍有明显重复，本次未进行通用语言能力评测。这里的 loss 与 01 小语料训练的词表、语料和位置编码不同，不能直接横向比较。
 - 权重：[model.pt](../runs/rope_minimind_20261120_001/model.pt)；完整结果：[summary.json](../runs/rope_minimind_20261120_001/summary.json)；样例：[samples.txt](../runs/rope_minimind_20261120_001/samples.txt)。复现命令与加载方法见 [训练说明](../training/README.md)。
 
+## 2026-11-30：主线连续 KV cache 与分页 KV cache
+
+### 环境与计量
+
+- 使用 [benchmark.py](../benchmark.py) 和 [RoPE checkpoint](../runs/rope_minimind_20261120_001/model.pt)。模型为 6 层、4 个 attention head、`d_model=256`、最大上下文 256，推理使用 FP32。环境为 `kvcache`，PyTorch `2.9.1+cu128`。GPU 使用单张 NVIDIA A30，合成长输入和 MiniMind 长输入分别对应 Slurm 作业 `24787`、`24788`。
+- 每组共用输入 token、权重、贪心采样、并发与调度设置。CPU 混合负载的输入和生成长度依次为 `(16, 16)`、`(63, 24)`、`(131, 48)`、`(192, 32)`。GPU 两组均为 192 个输入 token、32 个输出 token，MiniMind 文本取自本地 `val.jsonl`。
+- 每个后端先预热一轮，再交替执行连续版和分页版。吞吐为实际生成的输出 token 数除以 `Engine.step()` 循环的中位耗时，含 prefill、decode、调度和采样。模型加载、输入编码、请求提交和块池创建在计时外。GPU 在计时前后同步。
+- GPU 峰值增量使用 `max_memory_allocated()` 减去建池和执行请求前的模型常驻分配，取各轮最大值，包含 KV 缓存和临时张量。共享块池列记录分页预分配张量大小。连续版在各请求中分别分配 KV，计入峰值增量。
+
+### 复现命令
+
+在项目根目录执行。
+
+```bash
+conda activate kvcache
+
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -B benchmark.py \
+  --device cpu --dataset synthetic --profile mixed --requests 4 --repeats 2
+
+srun -p gpu --gres=gpu:1 --cpus-per-task=4 --mem=8G --time=00:10:00 \
+  python -B -u benchmark.py --device cuda --dataset synthetic --profile long \
+  --requests 32 --concurrency 8 --repeats 3 --block-size 16
+
+srun -p gpu --gres=gpu:1 --cpus-per-task=4 --mem=8G --time=00:10:00 \
+  python -B -u benchmark.py --device cuda --dataset minimind --profile long \
+  --requests 32 --concurrency 8 --repeats 3 --block-size 16
+```
+
+### 实测结果
+
+| 负载 | 请求数 / 并发 | 输出 token | 缓存 | 耗时中位数 (s) | 吞吐 (输出 tok/s) | GPU 峰值增量 (MiB) | 共享块池 (MiB) |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| CPU，合成混合长度 | 4 / 2 | 120 | 连续 | 0.386 | 311.2 | 待测 | 0.00 |
+| CPU，合成混合长度 | 4 / 2 | 120 | 分页 | 0.509 | 235.9 | 待测 | 6.00 |
+| A30，合成长输入 | 32 / 8 | 1024 | 连续 | 1.043 | 981.7 | 42.45 | 0.00 |
+| A30，合成长输入 | 32 / 8 | 1024 | 分页 | 2.218 | 461.7 | 44.45 | 24.00 |
+| A30，MiniMind 长输入 | 32 / 8 | 1024 | 连续 | 1.044 | 980.9 | 42.45 | 0.00 |
+| A30，MiniMind 长输入 | 32 / 8 | 1024 | 分页 | 2.244 | 456.4 | 44.45 | 24.00 |
+
+三组实验中，连续版和分页版逐请求生成的 token 序列均一致。分页版的总耗时在 CPU 混合负载上为连续版的 1.32 倍，在 A30 长输入上为 2.13–2.15 倍。A30 两组的峰值增量差均为 2.00 MiB。后续分段显存测量见下节。
+
+### 缓存读取与显存
+
+本节的分页基线在 decode 时由 `get_layer()` 用 `torch.cat()` 把单个请求的各页拼成临时连续 K/V，再把它们复制到供 attention 使用的批量 `K`、`V` 张量。`torch.cat()` 的结果会额外占用临时显存。上表记录的是整个推理过程的峰值，里面还包含预分配块池、批量 K/V 和 attention 的中间张量。块归还后可以服务后续请求，池张量仍常驻。[分页读取](../llm_inference/paged.py#L110) · [批量 decode](../llm_inference/model.py#L135)
+
+- 去掉单请求的 `torch.cat()` 可以保留现有 attention。按逻辑页顺序把有效 K/V 直接拷入已有的批量张量对应切片，后面的 mask、softmax 和矩阵乘法继续复用。这条路径仍会生成整批连续 K/V。
+- 如果要省掉整批连续 K/V 张量，需要让 attention 后端接收块表和有效长度，直接从物理页读取。各页共享同一个 softmax 归一化，可以用分块归约合并。attention 的数学定义保持一致，变化发生在张量访问和计算实现。[vLLM 的分页 attention 设计](https://docs.vllm.ai/en/v0.15.0/design/paged_attention/)
+
+## 2026-12-02 逐页拷贝与 prefill 峰值
+
+### 端到端对照
+
+在同一张 NVIDIA A30 上对比原分页 `cat` 版和逐页 `copy_()` 版，Slurm 作业 `24923`。沿用上节的 FP32 权重、输入和计量口径。每组 32 个请求、并发 8、输入 192 token、输出 32 token、块大小 16，预热一轮后测三轮。两种分页路径都与同轮连续缓存逐请求比较输出 token，结果一致。[逐页拷贝](../llm_inference/paged.py#L93) · [Benchmark](../benchmark.py#L142)
+
+| 负载 | 分页读取 | 耗时中位数 (s) | 吞吐 (输出 tok/s) | 整轮峰值增量 (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| A30，合成长输入 | 原 `cat` | 2.196 | 466.2 | 44.45 |
+| A30，合成长输入 | 逐页 `copy_()` | 3.670 | 279.0 | 44.45 |
+| A30，MiniMind 长输入 | 原 `cat` | 2.200 | 465.4 | 44.45 |
+| A30，MiniMind 长输入 | 逐页 `copy_()` | 3.676 | 278.6 | 44.45 |
+
+逐页拷贝使两组 GPU 的端到端耗时均增加约 67%。连续版四次对照的耗时中位数为 1.064–1.068 s，峰值增量为 42.45 MiB。CPU 合成混合负载下，4 个请求、并发 2、共输出 120 token，连续版为 0.397 s、301.9 tok/s，逐页版为 0.528 s、227.4 tok/s，输出一致。逐页拷贝的算子耗时待测。
+
+在项目根目录执行下列命令。GPU 对照在同一进程中通过临时替换 `copy_layer_to()` 恢复原 `cat` 路径。
+
+```bash
+conda activate kvcache
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -B -u benchmark.py \
+  --device cpu --dataset synthetic --profile mixed --requests 4 \
+  --concurrency 2 --repeats 2 --block-size 16
+
+srun -p gpu --gres=gpu:1 --cpus-per-task=4 --mem=8G --time=00:04:00 \
+  python -B -u - <<'PY'
+from contextlib import nullcontext
+import sys
+from unittest.mock import patch
+
+import benchmark
+from llm_inference.paged import PagedKVCache
+
+def original_cat_copy(self, layer_idx, end_pos, k_out, v_out):
+    k, v = self.get_layer(layer_idx, end_pos)
+    k_out[:, :end_pos] = k[0]
+    v_out[:, :end_pos] = v[0]
+
+for dataset, order in (("synthetic", (True, False)), ("minimind", (False, True))):
+    for use_cat in order:
+        print(dataset, "cat" if use_cat else "copy", flush=True)
+        sys.argv = [
+            "benchmark.py", "--device", "cuda", "--dataset", dataset,
+            "--profile", "long", "--requests", "32", "--concurrency", "8",
+            "--repeats", "3", "--block-size", "16",
+        ]
+        context = (
+            patch.object(PagedKVCache, "copy_layer_to", original_cat_copy)
+            if use_cat else nullcontext()
+        )
+        with context:
+            benchmark.main()
+PY
+```
+
+### 分阶段峰值
+
+Slurm 作业 `24924` 使用同一合成长输入负载。每种后端预热一个 8 请求批次，正式运行包含 4 轮 prefill 和 124 轮 decode。在 `ModelRunner._execute_prefill()` 和 `_execute_decode()` 每次调用前重置 CUDA 峰值统计，返回后读取并减去建池前的模型常驻分配，各阶段取最大值。分页两版都包含 24.00 MiB 常驻块池。[ModelRunner](../llm_inference/model_runner.py#L59) · [块池创建](../benchmark.py#L64)
+
+| 分页读取 | Prefill 峰值增量 (MiB) | Decode 峰值增量 (MiB) | 整轮峰值增量 (MiB) |
+| --- | ---: | ---: | ---: |
+| 原 `cat` | 44.45 | 28.15 | 44.45 |
+| 逐页 `copy_()` | 44.45 | 27.79 | 44.45 |
+
+逐页拷贝让 decode 峰值降低了 0.36 MiB。两版的整轮峰值都发生在 prefill，因此保持 44.45 MiB。
+
+### Prefill 峰值来自哪里
+
+仍用 A30 合成长输入负载。Slurm 作业 `24927` 用 PyTorch CUDA 分配历史记录分配与释放事件，还原峰值时同时存在的张量。作业 `24928` 按 `CasualSelfAttention.prefill_batch()` 的 Python 代码行逐行重置峰值，分别读取 `allocated_bytes.all.peak` 和 `requested_bytes.all.peak`。两项都减去相应的建池前模型基线。[Prefill attention](../llm_inference/model.py#L97)
+
+峰值首次出现在 `prob @ V_new`。这时遮罩后的 `score` 和 softmax 输出 `prob` 同时存在。它们的形状都是 `[8, 4, 192, 192]`，FP32 下各占 4.50 MiB。矩阵乘法还为非连续的 `V_new` 创建了一份连续副本，并分配输出，两项各占 1.50 MiB。紧接着的输出投影也达到相同的分配峰值。[分数、softmax 与输出投影](../llm_inference/model.py#L105)
+
+| `prob @ V_new` 达到峰值时仍在用的分配 | 请求大小 (MiB) |
+| --- | ---: |
+| 共享块池的 K 和 V | 24.00 |
+| 遮罩后的 `score` 与 softmax 输出 `prob` | 9.00 |
+| 当前层的 `Q`、`K_new`、`V_new` | 4.50 |
+| 残差输入与 LayerNorm 输出 | 3.00 |
+| `V_new` 的连续副本与矩阵乘法输出 | 3.00 |
+| 输入 token ID 与位置索引 | 0.013 |
+| **张量请求大小合计** | **43.51** |
+
+同一行的 PyTorch 分配峰值增量为 **44.45 MiB**，比张量请求大小多 **0.93 MiB**，对应分配器实际分配大小与请求大小的差值。块池是最大的常驻项。`score` 和 `prob` 合计 9.00 MiB，是峰值处最大的临时项，其大小随批次补齐长度的平方增长。两种分页读取路径执行相同的 prefill，所以去掉 decode 中的 `cat()` 不会改变这里的峰值。[块池预分配](../benchmark.py#L64) · [Prefill 注意力](../llm_inference/model.py#L105)
+
 ## 实验模板
 
 ### 问题与结论

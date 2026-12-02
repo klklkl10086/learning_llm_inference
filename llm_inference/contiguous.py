@@ -33,6 +33,11 @@ class KVCache:
             self.values[layer_idx][:, :, :end_pos, :],
         )
 
+    def copy_layer_to(self, layer_idx, end_pos, k_out, v_out):
+        k, v = self.get_layer(layer_idx, end_pos)
+        k_out[:, :end_pos, :].copy_(k[0])
+        v_out[:, :end_pos, :].copy_(v[0])
+
     def advance(self, num_tokens: int):
         """更新length"""
         if self.length + num_tokens > self.capacity:

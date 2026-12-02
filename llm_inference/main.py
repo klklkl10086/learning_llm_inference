@@ -9,13 +9,13 @@ checkpoint = torch.load(
     map_location="cpu",
     weights_only=True,
 )
-
+block_size = 4
 
 model = LiteGPT(checkpoint["config"])
 max_len = model.config["max_seq_len"]
 blocks_per_request = (max_len + block_size - 1) // block_size
 max_active_requests = 2
-block_size = 4
+
 model.load_state_dict(checkpoint["model_state_dict"], strict=True)
 
 
@@ -38,7 +38,7 @@ engine = Engine(
     cache_factory=partial(PagedKVCache, pool=pool, max_len=max_len),
 )
 
-engine.add_request("A", [stoi[c] for c in "人工智能"], max_new_tokens=4)
+engine.add_request("A", [stoi[c] for c in "人工智能"], max_new_tokens=10)
 engine.add_request("B", [stoi[c] for c in "今天的天气"], max_new_tokens=3)
 
 while (result := engine.step()) is not None:

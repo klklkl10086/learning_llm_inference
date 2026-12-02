@@ -90,6 +90,23 @@ class PagedKVCache:
                 v_new[0, :, src : src + count]
             )
             pos += count
+    def copy_layer_to(self, layer_idx, end_pos,k_out,v_out):#kvout = [H,L,D]
+        """将目标KV块复制到指定位置"""
+        if not 0 < end_pos <= self.capacity:
+            raise ValueError("无效的 KV 读取范围")
+
+        block_size = self.pool.block_size
+        blocks = (end_pos + block_size - 1) // block_size  # 计算起始逻辑位置
+        ids = self.block_ids[:blocks]  # 得到对应的起始物理编号
+        start_pos = 0
+        for i, block_id in enumerate(ids):
+            pos = min(block_size, end_pos - i * block_size)
+
+            k_out[:, start_pos:start_pos+pos,:].copy_(self.pool.keys[layer_idx, block_id, :, :pos,:])
+            v_out[:, start_pos:start_pos+pos,:].copy_(self.pool.values[layer_idx, block_id, :, :pos,:])
+            start_pos += pos 
+
+   
 
     def get_layer(self, layer_idx, end_pos):
         """返回指定层指定截止位置的前缀KV[1,H,T,D]"""
