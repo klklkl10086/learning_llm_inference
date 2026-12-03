@@ -192,6 +192,122 @@ Slurm 作业 `24924` 使用同一合成长输入负载。每种后端预热一�
 
 同一行的 PyTorch 分配峰值增量为 **44.45 MiB**，比张量请求大小多 **0.93 MiB**，对应分配器实际分配大小与请求大小的差值。块池是最大的常驻项。`score` 和 `prob` 合计 9.00 MiB，是峰值处最大的临时项，其大小随批次补齐长度的平方增长。两种分页读取路径执行相同的 prefill，所以去掉 decode 中的 `cat()` 不会改变这里的峰值。[块池预分配](../benchmark.py#L64) · [Prefill 注意力](../llm_inference/model.py#L105)
 
+## 2026-12-03 Prefill 使用 PyTorch SDPA
+
+### 环境与对照方法
+
+- 单张 NVIDIA A30，Slurm 作业 `24931`，环境为 `kvcache`、PyTorch `2.9.1+cu128`、CUDA 12.8。沿用同一个 RoPE checkpoint 和 FP32 dtype。合成长输入负载的随机种子为 42，共 32 个请求，并发 8，每个请求输入 192 token、输出 32 token，分页块大小 16，块池 24.00 MiB。
+- 对照组使用 `662c3ec` 的手写 `matmul → masked_fill → softmax → matmul` prefill。实验组使用 `F.scaled_dot_product_attention(..., is_causal=True, dropout_p=0.0)`。两组共用模型权重、调度、采样和逐页拷贝的 decode 路径。算子追踪记录到每层都调用 `aten::_scaled_dot_product_efficient_attention`，即 PyTorch 的 memory-efficient attention 后端。[Prefill 实现](../llm_inference/model.py#L97) · [PyTorch SDPA 文档](https://docs.pytorch.org/docs/2.9/generated/torch.nn.functional.scaled_dot_product_attention.html)
+- 两组各预热一个 8 请求批次，交替运行五轮。每轮用 CUDA Event 包围四次 `ModelRunner._execute_prefill()`，累加间隔后取中位数，包含 prompt 张量准备、模型前向和 KV 写入。端到端耗时沿用 `Engine.step()` 计时。分阶段峰值另跑一轮，在每次 prefill 前重置 CUDA 峰值统计，并取四次的最大值。显存都以建池前的模型常驻分配为基线。
+
+### 实测结果
+
+| Prefill 实现 | 四批 prefill 总耗时中位数 (ms) | Prefill 峰值增量 (MiB) | 整轮峰值增量 (MiB) | 端到端耗时中位数 (s) | 吞吐 (输出 tok/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 手写 attention | 121.69 | 43.51 | 43.51 | 4.451 | 230.06 |
+| SDPA | 117.25 | 42.01 | 42.01 | 4.449 | 230.17 |
+
+SDPA 将四批 prefill 的总耗时减少了 **4.43 ms（3.6%）**，prefill 和整轮峰值各下降 **1.50 MiB**。五轮的端到端耗时区间重叠，这组负载下未观察到明确的整体吞吐提升。
+
+另在 Slurm 作业 `24932` 追踪一个同形状的 SDPA prefill 批次。新的 **42.01 MiB** 峰值发生在 Transformer 的 FFN 中。第一层线性投影的输出和 GELU 的输出同时存在，形状均为 `[8, 192, 1024]`，FP32 下各占 **6.00 MiB**。此时还有 24.00 MiB 的块池和约 6.01 MiB 的其他激活及索引。手写版的峰值位于 attention，SDPA 降低了这一段的分配后，整轮峰值转由 FFN 决定。[FFN 定义](../llm_inference/model.py#L168) · [Prefill 中调用 FFN](../llm_inference/model.py#L179)
+
+32 个请求共生成的 1,024 个 token 在所有轮次一致。另外比较了长输入与异长批次（长度 1、3、4、5、15、16、17、192）的 prefill logits，并继续喂入相同的固定 token 做三步 decode。所有 logits 均通过 `torch.testing.assert_close(rtol=1e-4, atol=1e-4)`，argmax 一致。CPU 混合负载也通过现有 benchmark，连续和分页缓存的 120 个生成 token 一致。
+
+| 数值对照 | Prefill logits 最大绝对误差 | Prefill logits 平均绝对误差 | 三步 decode logits 最大绝对误差 |
+| --- | ---: | ---: | ---: |
+| 长输入 | 8.34e-6 | 1.67e-6 | 4.77e-6 |
+| 异长输入 | 6.20e-6 | 8.87e-7 | 4.53e-6 |
+
+### 复现 GPU 对照
+
+在项目根目录运行。脚本在同一个进程里切换原实现和 SDPA。峰值测量与计时分两次执行。
+
+```bash
+conda activate kvcache
+srun -p gpu --gres=gpu:1 --cpus-per-task=4 --mem=8G --time=00:05:00 \
+  python -B -u - <<'PY'
+from argparse import Namespace
+from contextlib import nullcontext
+from statistics import median
+from subprocess import check_output
+from unittest.mock import patch
+
+import torch
+import benchmark
+from llm_inference.model import CasualSelfAttention, LiteGPT
+from llm_inference.model_runner import ModelRunner
+
+source = check_output(["git", "show", "662c3ec:llm_inference/model.py"], text=True)
+reference = {"__name__": "llm_inference.eager_reference", "__package__": "llm_inference"}
+exec(source, reference)
+eager = reference["CasualSelfAttention"].prefill_batch
+runner_prefill = ModelRunner._execute_prefill
+checkpoint = torch.load(benchmark.CHECKPOINT, map_location="cpu", weights_only=True)
+model = LiteGPT(checkpoint["config"])
+model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+model = model.cuda().eval()
+args = Namespace(dataset="synthetic", profile="long", seed=42,
+                 requests=32, concurrency=8, block_size=16)
+workload = benchmark.make_workload(args, checkpoint["tokenizer"]["chars"], 256)
+
+def use_variant(name):
+    if name == "eager":
+        return patch.object(CasualSelfAttention, "prefill_batch", eager)
+    return nullcontext()
+
+def measure(stage_memory=False):
+    events = []
+    peaks = []
+    baseline = torch.cuda.memory_allocated()
+
+    def record(self, *args, **kwargs):
+        if stage_memory:
+            torch.cuda.reset_peak_memory_stats()
+            logits = runner_prefill(self, *args, **kwargs)
+            peaks.append(torch.cuda.max_memory_allocated() - baseline)
+            return logits
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        logits = runner_prefill(self, *args, **kwargs)
+        end.record()
+        events.append((start, end))
+        return logits
+
+    with patch.object(ModelRunner, "_execute_prefill", record):
+        elapsed, peak, _, outputs = benchmark.run_once(model, workload, args, "paged")
+    if stage_memory:
+        return max(peaks) / benchmark.MIB
+    prefill_ms = sum(start.elapsed_time(end) for start, end in events)
+    return elapsed, peak / benchmark.MIB, prefill_ms, outputs
+
+names = ("eager", "sdpa")
+rows = {name: [] for name in names}
+for name in names:
+    with use_variant(name):
+        benchmark.run_once(model, workload[:8], args, "paged")
+
+expected = None
+for repeat in range(5):
+    for name in (names if repeat % 2 == 0 else names[::-1]):
+        with use_variant(name):
+            elapsed, peak, prefill_ms, outputs = measure()
+        if expected is None:
+            expected = outputs
+        assert outputs == expected
+        rows[name].append((elapsed, peak, prefill_ms))
+
+tokens = sum(map(len, expected.values()))
+for name, trials in rows.items():
+    with use_variant(name):
+        stage_peak = measure(stage_memory=True)
+    elapsed = median(row[0] for row in trials)
+    print(name, "prefill ms", median(row[2] for row in trials),
+          "prefill peak MiB", stage_peak, "total peak MiB", max(row[1] for row in trials),
+          "end-to-end s", elapsed, "output tok/s", tokens / elapsed)
+PY
+```
+
 ## 实验模板
 
 ### 问题与结论

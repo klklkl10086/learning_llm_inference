@@ -89,8 +89,8 @@ class CasualSelfAttention(nn.Module):
 
         assert C % self.config["n_heads"] == 0
 
-        x = x.reshape(B, T, self.config["n_heads"], self.d_head)
-        x = x.transpose(1, 2)
+        x = x.reshape(B, T, self.config["n_heads"], self.d_head)#[B,T,H,D]
+        x = x.transpose(1, 2)#[B,H,T,D]
 
         return x
 
@@ -101,12 +101,10 @@ class CasualSelfAttention(nn.Module):
         K_new = self.RoPE(self.mutihead(self.Wk(x)), positions)
         V_new = self.mutihead(self.Wv(x))
 
-        # prefill无历史KV；直接用新算出的 K/V 计算注意力。
-        score = Q @ K_new.transpose(-2, -1) / math.sqrt(self.d_head)
-        causal_mask = self.mask[:T, :T]
-        score = score.masked_fill(causal_mask == 0, float("-inf"))
-        prob = self.drop(F.softmax(score, dim=-1))
-        output = (prob @ V_new).transpose(1, 2).reshape(B, T, self.config["d_model"])
+        output = F.scaled_dot_product_attention(
+            Q, K_new, V_new, is_causal=True, dropout_p=0.0
+        )
+        output = output.transpose(1, 2).reshape(B, T, self.config["d_model"])
         output = self.ffn(output)
 
         for b, length in enumerate(lengths):
