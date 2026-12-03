@@ -13,11 +13,13 @@ class Engine:
         max_batch_input_tokens: int,
         pad_token_id: int = 0,
         cache_factory: CacheFactory | None = None,
+        prefill_chunk_size: int | None = None
     ):
         self.scheduler = Scheduler(
             max_active_requests=max_active_requests,
             max_batch_input_tokens=max_batch_input_tokens,
             max_model_len=model.config["max_seq_len"],
+            prefill_chunk_size=prefill_chunk_size
         )
         self.runner = ModelRunner(
             model, pad_token_id=pad_token_id, cache_factory=cache_factory
@@ -43,8 +45,14 @@ class Engine:
             item.request_id: self._requests[item.request_id] for item in plan.items
         }
 
-        sampled_tokens = self.runner.execute(plan, batch_requests)
-        finished_ids = self.scheduler.update(plan.batch_id, sampled_tokens)
+        try:
+            sampled_tokens = self.runner.execute(plan, batch_requests)
+            finished_ids = self.scheduler.update(plan.batch_id, sampled_tokens)
+        except Exception:
+            failed_ids = self.scheduler.fail_batch(plan.batch_id)
+            self.runner.release(failed_ids)
+            raise
+
         self.runner.release(finished_ids)
 
         return sampled_tokens, finished_ids

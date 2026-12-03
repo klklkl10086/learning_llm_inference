@@ -93,6 +93,31 @@ class CasualSelfAttention(nn.Module):
         x = x.transpose(1, 2)#[B,H,T,D]
 
         return x
+    
+    def prefill_chunk(self,x,position,cache,layer_idx):
+        """单请求prefill chunk x shape = [1,T,D]"""
+
+        _,T,_ = x.shape
+        start_pos =cache.length 
+        end_pos = start_pos + T
+        Q = self.RoPE(self.mutihead(self.Wq(x)), position)
+        K_new = self.RoPE(self.mutihead(self.Wk(x)), position)
+        V_new = self.mutihead(self.Wv(x))
+        cache.write(layer_idx,start_pos,K_new,V_new)
+        K, V = cache.get_layer(layer_idx, end_pos)
+        attn_mask = torch.ones(
+                (T,end_pos),
+                dtype=torch.bool,
+                device=Q.device
+            ).tril(diagonal=start_pos)
+        output = F.scaled_dot_product_attention(
+            Q, K, V, attn_mask=attn_mask, dropout_p=0.0
+        )
+        output = output.transpose(1, 2).reshape(1,T, self.config["d_model"])
+        output = self.ffn(output)
+        
+        return output
+
 
     def prefill_batch(self, x, positions, lengths, caches, layer_idx):
         """计算补齐后的整批注意力 只缓存每个请求的有效prompt,不包含padding部分。"""
@@ -171,6 +196,13 @@ class TransformerBlock(nn.Module):
         )
         self.drop = nn.Dropout(config["dropout"])
 
+    def prefill_chunk(self,x,position,cache,layer_idx):
+        attn_output = self.atte.prefill_chunk(
+            self.layerNorm1(x), position, cache, layer_idx
+        )
+        x = x + self.drop(attn_output)
+        x = x + self.drop(self.ffn(self.layerNorm2(x)))
+        return x
     def prefill_batch(self, x, positions, lengths, caches, layer_idx):
         attn_output = self.atte.prefill_batch(
             self.layerNorm1(x), positions, lengths, caches, layer_idx
@@ -219,6 +251,27 @@ class LiteGPT(nn.Module):
             if isinstance(module, nn.Linear) and module.bias is not None:
                 nn.init.zeros_(module.bias)
 
+    @torch.no_grad()
+    def prefill_chunk(self,token_ids,cache):
+        """对单个请求进行chunk prefill"""
+        start_pos = cache.length
+        end_pos = start_pos+len(token_ids)
+        device = self.token_embedding.weight.device
+        cache.reserve(end_pos)
+        input_ids = torch.tensor([token_ids], dtype=torch.long, device=device)
+        #计算绝对位置
+        position = torch.arange(len(token_ids), device=device)
+        position = position+start_pos#绝对位置
+
+        x = self.drop(self.token_embedding(input_ids))
+        for layer_idx, block in enumerate(self.trans):
+            x = block.prefill_chunk(x, position, cache, layer_idx)
+        logits = self.lm_head(self.layerNorm(x[:, -1, :]))
+        cache.advance(len(token_ids))
+        return logits
+        
+
+      
     @torch.no_grad()
     def prefill_batch(self, prompts, pad_token_id=0, max_new_tokens=None,caches = None):
         """

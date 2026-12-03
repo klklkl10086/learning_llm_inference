@@ -308,6 +308,177 @@ for name, trials in rows.items():
 PY
 ```
 
+## 2026-12-03 单请求 Chunked Prefill
+
+### 环境与计量
+
+- 基于 `7ccea15` 和工作区新增的 `prefill_chunk()`。沿用同一个 RoPE checkpoint、PyTorch `2.9.1+cu128` 和 FP32。分别使用单线程 CPU 和一张 NVIDIA A30，GPU 测量为 Slurm 作业 `24982`。分页块大小为 16，单请求块池为 3.00 MiB。[分块模型入口](../llm_inference/model.py#L255)
+- 性能实验使用随机种子 42 的同一个 192-token prompt，每次测量从空缓存开始。对照 `prefill_batch()` 一次算完与 `prefill_chunk()` 按 128、64、32 token 计算，对每种组合预热三次、交替测九轮。耗时取中位数，覆盖 prompt 张量准备、模型前向和 KV 写入。GPU 在整段计时的前后同步。峰值取九轮最大值，以建池前的模型常驻显存为基线，包含 KV cache。
+- 实验直接调用模型入口。调度、采样、TTFT、ITL 和在线吞吐留待接入 Engine 后测量。
+
+### 正确性
+
+连续缓存和分页缓存均检查了每块结束后的缓存长度、各前缀的末位置 logits、各层最终 K/V、三个固定 token 的后续 decode logits 和缓存回收。所有数值对照通过 `torch.testing.assert_close(rtol=1e-4, atol=1e-4)`，logits 的 argmax 一致。两种缓存的最大误差如下。
+
+| 分块方式 | 各前缀 prefill logits 最大绝对误差 | 最终 K/V 最大绝对误差 | 三步 decode logits 最大绝对误差 |
+| --- | ---: | ---: | ---: |
+| 192 | 0 | 0 | 0 |
+| 64 + 64 + 64 | 0 | 0 | 0 |
+| 63 + 64 + 66 | 2.38e-6 | 1.91e-6 | 2.74e-6 |
+| 1 + 15 + 1 + 176 | 3.34e-6 | 2.15e-6 | 3.58e-6 |
+
+A30 上各分块大小相对完整 prefill 的最终 logits 最大绝对误差为 `5.01e-6`，argmax 一致。
+
+### 性能
+
+| Prefill 方式 | CPU 连续 (ms) | CPU 分页 (ms) | A30 连续 (ms) | A30 分页 (ms) | A30 连续峰值增量 (MiB) | A30 分页峰值增量 (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 整段 192 | 25.28 | 27.10 | 5.11 | 7.72 | 5.25 | 5.25 |
+| 每块至多 128 | 30.68 | 34.25 | 10.51 | 14.82 | 4.50 | 4.50 |
+| 每块 64 | 35.46 | 39.41 | 15.68 | 20.35 | 3.77 | 3.85 |
+| 每块 32 | 50.05 | 55.81 | 31.42 | 37.68 | 3.40 | 3.62 |
+
+A30 分页缓存下，64-token 分块将峰值降低约 27%，整个 prompt 的 prefill 耗时约为整段版的 2.63 倍。Profiler 显示整段版和 64-token 分块版都走 `aten::_scaled_dot_product_efficient_attention`，调用次数分别为 6 和 18。这个实验量化了单请求分块的耗时与显存取舍，在线场景还需测量 decode 请求能否在这些块之间更及时地推进。[分页缓存读取](../llm_inference/paged.py#L111)
+
+### 复现性能对照
+
+在项目根目录执行。测 CPU 时，把 `bench_command` 改为 `(python -B -u - cpu)`，保留同一段 Python。
+
+```bash
+conda activate kvcache
+bench_command=(srun -p gpu --gres=gpu:1 --cpus-per-task=4 --mem=8G --time=00:04:00
+               python -B -u - cuda)
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 "${bench_command[@]}" <<'PY'
+from statistics import median
+from time import perf_counter
+import sys
+
+import torch
+
+from llm_inference.contiguous import KVCache
+from llm_inference.model import LiteGPT
+from llm_inference.paged import BlockPool, PagedKVCache
+
+device = torch.device(sys.argv[1])
+on_cuda = device.type == "cuda"
+checkpoint = torch.load("runs/rope_minimind_20261120_001/model.pt",
+                        map_location="cpu", weights_only=True)
+config = checkpoint["config"]
+model = LiteGPT(config).eval()
+model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+model = model.to(device)
+generator = torch.Generator().manual_seed(42)
+prompt = torch.randint(config["vocab_size"], (193,), generator=generator)[:192].tolist()
+variants = (None, 128, 64, 32)
+
+def make_cache(backend):
+    if backend == "contiguous":
+        return KVCache(config["n_layers"], config["max_seq_len"])
+    pool = BlockPool(
+        num_layers=config["n_layers"], num_blocks=16, block_size=16,
+        num_kv_heads=config["n_heads"], head_dim=config["d_model"] // config["n_heads"],
+        like=model.token_embedding.weight,
+    )
+    return PagedKVCache(pool, config["max_seq_len"])
+
+def measure(backend, chunk_size):
+    if on_cuda:
+        torch.cuda.synchronize(device)
+        baseline = torch.cuda.memory_allocated(device)
+        torch.cuda.reset_peak_memory_stats(device)
+    cache = make_cache(backend)
+    if on_cuda:
+        torch.cuda.synchronize(device)
+    start = perf_counter()
+    if chunk_size is None:
+        cache.reserve(len(prompt))
+        logits, _ = model.prefill_batch([prompt], caches=[cache])
+    else:
+        for offset in range(0, len(prompt), chunk_size):
+            logits = model.prefill_chunk(prompt[offset:offset + chunk_size], cache)
+    if on_cuda:
+        torch.cuda.synchronize(device)
+    elapsed_ms = (perf_counter() - start) * 1000
+    peak_mib = (torch.cuda.max_memory_allocated(device) - baseline) / 2**20 if on_cuda else None
+    assert cache.length == len(prompt)
+    cache.release()
+    return elapsed_ms, peak_mib, logits.cpu()
+
+for backend in ("contiguous", "paged"):
+    for chunk_size in variants:
+        for _ in range(3):
+            measure(backend, chunk_size)
+    trials = {chunk_size: [] for chunk_size in variants}
+    reference = None
+    for repeat in range(9):
+        for chunk_size in (variants if repeat % 2 == 0 else variants[::-1]):
+            elapsed, peak, logits = measure(backend, chunk_size)
+            if reference is None:
+                reference = logits
+            torch.testing.assert_close(logits, reference, rtol=1e-4, atol=1e-4)
+            assert torch.equal(logits.argmax(-1), reference.argmax(-1))
+            trials[chunk_size].append((elapsed, peak))
+    for chunk_size, rows in trials.items():
+        peak = max(row[1] for row in rows) if on_cuda else "未测"
+        print(backend, chunk_size, "prefill ms", median(row[0] for row in rows), "peak MiB", peak)
+PY
+```
+
+## 2026-12-03 Chunked Prefill 接入 Engine 的性能对照
+
+### 环境与计量
+
+- 基于 `7ccea15` 和当前工作区中的 Engine、Scheduler、ModelRunner 及模型分块改动。单张 NVIDIA A30，节点 `g2c15`，Slurm 作业 `24992`，PyTorch `2.9.1+cu128`、CUDA 12.8。沿用 RoPE checkpoint，FP32，6 层、4 个 head、`d_model=256`、最大上下文 256。分页块大小固定为 16。[实验脚本](../runs/chunk_engine_experiment_20261203.py) · [逐轮原始数据](../runs/chunk_engine_results_20261203.json)
+- 对照 `prefill_chunk_size=None` 与 128、64、32。所有方案共用同一个模型和输入 token，使用 greedy argmax。每组先完整预热一轮，正式测量时交替正序、倒序执行四种配置。吞吐为实际输出 token 总数除以整轮耗时。GPU 在计时前后同步。
+- 显存使用 `max_memory_allocated()` 减去建池前模型常驻分配，各轮取最大值。块池创建和首次请求提交在计时外，块池显存计入峰值。当前完整 prefill 可以批量计算多个请求，分块路径一次处理一个请求，调度后穿插批量 decode。下列结果包含这一批处理方式的变化。
+
+### 批量长输入
+
+沿用 `benchmark.make_workload()` 的 `synthetic/long` 输入，随机种子 42。32 个请求全部预先提交，并发 8，每个输入 192 token、输出 32 token，共生成 1,024 个 token。单轮输入预算为 1,536，块池为 24.00 MiB。每种配置正式测量五轮，耗时取中位数。
+
+| Prefill 配置 | 端到端耗时中位数 (s) | 吞吐 (输出 tok/s) | 整轮峰值增量 (MiB) | Prefill / chunk 批次数 | Decode 批次数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 整段 | 3.800 | 269.44 | 42.01 | 4 | 124 |
+| 每块至多 128 | 4.214 | 243.00 | 28.41 | 64 | 141 |
+| 每块 64 | 4.427 | 231.29 | 28.41 | 96 | 151 |
+| 每块 32 | 5.280 | 193.93 | 26.70 | 192 | 217 |
+
+64-token 分块使这组负载的整轮峰值降低 **32.4%**，端到端耗时增加 **16.5%**。32-token 分块的峰值降低 **36.5%**，耗时增加 **38.9%**。分块路径逐请求接纳和推进，模型前向及调度轮数随之增加。各请求会在不同轮次完成 prefill，所以 decode 批次数也发生变化。算子耗时未单独测量。
+
+### 在线加入长请求
+
+请求 A 输入 16 token、输出 64 token，在 A 产生第四个输出 token 后提交请求 B。B 输入 192 token、输出 32 token。输入分别取上述合成长输入中的第一个 prompt 的前 16 个 token 和第二个 prompt。并发固定为 2，单轮输入预算为 192，块池为 6.00 MiB，共输出 96 个 token。每种配置正式测九轮，表中时间和吞吐取各轮统计量的中位数。
+
+B 的 TTFT 从调用 `add_request()` 前开始计时，到 `Engine.step()` 返回 B 的第一个 token 为止。A 的 ITL 使用 B 提交后 A 的 60 个相邻输出间隔，包含跨越 B 提交时刻的间隔。每轮先计算 ITL 的中位数、P95 和最大值，再对九轮结果分别取中位数。P95 使用 `statistics.quantiles(..., n=100, method="inclusive")`。
+
+| Prefill 配置 | B 的 TTFT (ms) | A 的 ITL 中位数 (ms) | A 的 ITL P95 (ms) | A 的最大 ITL (ms) | 总耗时 (s) | 吞吐 (输出 tok/s) | 峰值增量 (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 整段 | 6.81 | 8.86 | 9.36 | 15.80 | 0.498 | 192.81 | 8.25 |
+| 每块至多 128 | 19.26 | 8.88 | 9.49 | 15.38 | 0.506 | 189.89 | 7.50 |
+| 每块 64 | 30.20 | 8.89 | 9.64 | 15.39 | 0.510 | 188.11 | 6.90 |
+| 每块 32 | 63.77 | 8.94 | 11.53 | 15.02 | 0.526 | 182.51 | 6.90 |
+
+这组负载下，分块降低了峰值显存，B 的首 token 等待时间增加。A 的 ITL 中位数相近，P95 随块数增加而上升，最大 ITL 的降幅较小，未观察到明确的生成延迟收益。此实验对应 192-token prompt 和当前每次执行一个请求的分块实现。分块期间 A 能继续生成，但每块都需要额外的调度及前向，最终效果取决于这些开销与单次完整 prefill 停顿的大小。
+
+### 输出与状态检查
+
+- 两种场景的所有预热和正式测量中，四种配置逐请求生成的完整 token 序列一致。批量场景每轮输出 1,024 个 token，在线场景每轮输出 96 个 token。
+- 所有请求结束时，Runner 的缓存映射为空，Scheduler 的 `_inflight_plan` 已清除，全部物理块归还块池，结束原因为 `max_new_tokens`。
+- 另用单并发槽、64-token 输入预算和 64-token chunk，处理一个 193-token prompt，生成三个 token。各轮 `(已计算 token 数, 已生成 token 数)` 为 `(64, 0)`、`(128, 0)`、`(192, 0)`、`(193, 1)`、`(194, 2)`、`(195, 3)`。覆盖槽位满时续算、非整除尾块、中间块空输出和最终回收。
+
+### 复现命令
+
+在项目根目录执行。脚本与原始 JSON 保存在 Git 忽略的 `runs/`，复现时需要保留这两个实验产物。
+
+```bash
+conda activate kvcache
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  srun -p gpu --gres=gpu:1 --cpus-per-task=4 --mem=8G --time=00:08:00 \
+  python -B -u runs/chunk_engine_experiment_20261203.py \
+  --device cuda --bulk-repeats 5 --online-repeats 9 \
+  --output runs/chunk_engine_results_20261203.json
+```
+
 ## 实验模板
 
 ### 问题与结论

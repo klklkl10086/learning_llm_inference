@@ -1,6 +1,6 @@
 """
 来源 ./05_scheduler/schedule.py
-整批 prefill 或整批 decode尚未实现分块prefill
+分块 prefill or batch prefill  或整批 decode尚未实现分块prefill
 调度策略:
 1. 上一批是prefill并且有可执行的 decode
        执行 decode
@@ -10,24 +10,6 @@
        执行decode
 4. 否则
        没有任务
-同一个批次中prefill 和 decode 不同时出现。
-一个请求 A 的流转是：
-add_request(A)
-    waiting = [A]
-    active  = []
-schedule() 选中 A 做 prefill
-    waiting = []
-    active  = [A]      ← 已经占用并发名额
-    inflight = PREFILL(A)
-                       ← 此时还没执行模型
-runner.execute(...)
-    为 A 创建并写入 KVCache
-scheduler.update(...)
-    记录计算进度、追加生成 token
-    active = [A]       ← 如果没结束，继续保留
-    inflight = None
-下一次 schedule()
-    A 才成为可以执行 decode 的请求
 """
 
 from dataclasses import dataclass
@@ -62,11 +44,13 @@ class Request:
 class BatchKind(Enum):
     PREFILL = auto()
     DECODE = auto()
+    PREFILL_CHUNK = auto()
 
 
 @dataclass(frozen=True)
 class ScheduledRequest:
     request_id: str
+    #也可以表示块大小
     start_pos: int
     num_tokens: int
 
@@ -85,6 +69,7 @@ class Scheduler:
         max_active_requests,
         max_batch_input_tokens,
         max_model_len,
+        prefill_chunk_size: int | None = None
     ):
         self.max_active_requests = max_active_requests
         self.max_batch_input_tokens = max_batch_input_tokens
@@ -93,7 +78,9 @@ class Scheduler:
         self._requests: dict[str, Request] = {}
 
         self._waiting: deque[str] = deque()  # 尚未参与调度、尚未占用并发名额的请求
-        self._active: deque[str] = deque()  # 已经参与调度、占用并发名额、尚未结束的请求
+        self._active: deque[str] = deque()  
+        # 已经参与调度、占用并发名额、尚未结束的请求
+        # prefill做一半或者decode没有完成
 
         self._inflight_plan: BatchPlan | None = None  # 本轮模型执行批次
 
@@ -101,14 +88,21 @@ class Scheduler:
 
         self._next_batch_id = 0
 
-    def _select_prefill_requests(self) -> tuple[str, ...]:
-        free_slots = self.max_active_requests - len(self._active)
+        self.prefill_chunk_size=prefill_chunk_size
 
+    def _select_prefill_requests(self) -> tuple[str, ...]:
+        for request_id in self._active:#已经占据槽位不用检查slot是否空闲
+            req = self._requests[request_id]
+            if req.num_computed_tokens<req.prompt_len:#chunk prefill
+                return (request_id,)
+
+        free_slots = self.max_active_requests - len(self._active)
         if free_slots <= 0:
             return ()
+
         selected: list[str] = []
         longest_prompt = 0
-
+        
         for request_id in self._waiting:
             if len(selected) >= free_slots:
                 break
@@ -117,14 +111,15 @@ class Scheduler:
                 raise RuntimeError(f"等待队列中的请求 {request_id} 状态错误")
             if req.num_computed_tokens != 0 or len(req.token_ids) != req.prompt_len:
                 raise RuntimeError(f"等待请求 {request_id} 已有计算或生成进度")
+            if self.prefill_chunk_size is not None:
+                return (request_id,)
             next_batch_size = len(selected) + 1
             next_longest_prompt = max(longest_prompt, req.prompt_len)
 
             padded_input_tokens = next_batch_size * next_longest_prompt
 
-            if (
-                padded_input_tokens > self.max_batch_input_tokens
-            ):  # 使用padded后的token数目进行比较而非真实需要计算的token数目
+            if (padded_input_tokens > self.max_batch_input_tokens): 
+                # 使用padded后的token数目进行比较而非真实需要计算的token数目
                 break
             selected.append(request_id)
             longest_prompt = next_longest_prompt
@@ -145,9 +140,9 @@ class Scheduler:
 
             if req.status is not RequestStatus.ACTIVE:
                 raise RuntimeError(f"等待队列中的请求 {request_id} 状态错误")
-            # 当前不支持分块prefill,上一批次完成后,active的prompt应该全部完成了prefill
+           
             if req.num_computed_tokens < req.prompt_len:
-                raise RuntimeError(f"活跃请求 {request_id} 的 prefill 尚未完成")
+                continue
 
             pending_tokens = len(req.token_ids) - req.num_computed_tokens
             if pending_tokens != 1:
@@ -172,12 +167,20 @@ class Scheduler:
         for request_id in request_ids:
             req = self._requests[request_id]
 
-            if kind is BatchKind.PREFILL:
-                start_pos = 0
-                num_tokens = req.prompt_len  # prefill没有实现分块prefill
+            if kind is BatchKind.PREFILL_CHUNK:
+                start_pos = req.num_computed_tokens
+                num_tokens = min(
+                    self.prefill_chunk_size,
+                    req.prompt_len-start_pos,
+                    self.max_batch_input_tokens
+                )
             elif kind is BatchKind.DECODE:
                 start_pos = req.num_computed_tokens
                 num_tokens = 1  # decode默认为1
+            elif kind is BatchKind.PREFILL:
+                start_pos = 0
+                num_tokens = req.prompt_len
+                
             else:
                 raise RuntimeError("未知批次类型")
             items.append(
@@ -191,15 +194,15 @@ class Scheduler:
         plan = BatchPlan(batch_id=self._next_batch_id, kind=kind, items=tuple(items))
 
         # 如果是prefill证明其第一次进入推理,需要初始化状态status
-        if kind is BatchKind.PREFILL:
+        if kind in (BatchKind.PREFILL, BatchKind.PREFILL_CHUNK):
             for request_id in request_ids:
-                queued_id = self._waiting.popleft()
-
-                if queued_id != request_id:
-                    raise RuntimeError("等待队列与调度名单不一致")
                 req = self._requests[request_id]
-                req.status = RequestStatus.ACTIVE
-                self._active.append(request_id)
+                if req.status is RequestStatus.WAITING:
+                    queued_id = self._waiting.popleft()
+                    if queued_id != request_id:
+                        raise RuntimeError("等待队列与调度名单不一致")
+                    req.status = RequestStatus.ACTIVE
+                    self._active.append(request_id)
         self._next_batch_id += 1
         self._inflight_plan = plan
         return plan
@@ -210,17 +213,23 @@ class Scheduler:
 
         decode_ids = self._select_decode_requests()  # 计算候选名单
 
-        if self._last_completed_kind is BatchKind.PREFILL and decode_ids:
-            return self._build_plan(
-                BatchKind.DECODE,
-                decode_ids,
-            )
+        if (
+            self._last_completed_kind
+            in (BatchKind.PREFILL, BatchKind.PREFILL_CHUNK)
+            and decode_ids
+        ):
+            return self._build_plan(BatchKind.DECODE, decode_ids)
 
         # 如果没有上面的那种情况,接纳新的请求
         prefill_ids = self._select_prefill_requests()
         if prefill_ids:
+            kind = (
+                BatchKind.PREFILL_CHUNK
+                if self.prefill_chunk_size is not None
+                else BatchKind.PREFILL
+            )
             return self._build_plan(
-                BatchKind.PREFILL,
+                kind,
                 prefill_ids,
             )
         # 没有可以接纳的新请求，就推进已有请求。
@@ -247,8 +256,12 @@ class Scheduler:
             raise ValueError("prompt 不能为空")
         if max_new_tokens < 0:
             raise ValueError("max_new_tokens 不能为负数")
-        if max_new_tokens > 0 and len(prompt_token_ids) > self.max_batch_input_tokens:
-            raise ValueError("prompt 超过本轮输入预算，当前不支持分块 prefill")
+        if (
+            max_new_tokens > 0
+            and self.prefill_chunk_size is None
+            and len(prompt_token_ids) > self.max_batch_input_tokens
+        ):
+            raise ValueError("prompt 超过本轮输入预算")
         if max_new_tokens > 0 and len(prompt_token_ids) > self.max_model_len:
             raise ValueError("prompt 超过模型上下文上限")
         req = Request(
@@ -265,11 +278,30 @@ class Scheduler:
             self._waiting.append(request_id)
         return req
 
+    def fail_batch(self, batch_id: int) -> tuple[str, ...]:
+        """结束失败批次中的请求，清除本轮计划，允许调度其他请求。"""
+        plan = self._inflight_plan
+        if plan is None:
+            raise RuntimeError("当前没有等待收尾的批次")
+        if batch_id != plan.batch_id:
+            raise ValueError("失败批次编号与当前计划不一致")
+
+        failed_ids = tuple(item.request_id for item in plan.items)
+        for request_id in failed_ids:
+            request = self._requests[request_id]
+            request.status = RequestStatus.FINISHED
+            request.finish_reason = "execution_error"
+            if request_id in self._active:
+                self._active.remove(request_id)
+
+        self._inflight_plan = None
+        return failed_ids
+
     def update(
         self,
         batch_id: int,
-        sampled_tokens: dict[str, int],
-        # 表示每个请求本轮生成的token
+        sampled_tokens: dict[str, int]
+        # 表示每个请求本轮生成的token,但也有可能为空由于prefill chunk
         # 例如sampled_tokens = {"requestA": 42, "requestB": 17}
         # 请求A本轮采样得到 token 42
     ) -> tuple[str, ...]:
@@ -282,22 +314,29 @@ class Scheduler:
             raise ValueError(
                 f"批次编号不匹配：" f"当前为 {plan.batch_id}，收到 {batch_id}"
             )
-        expected_ids = {item.request_id for item in plan.items}
-        if (
-            set(sampled_tokens) != expected_ids
-        ):  # set(sampled_tokens) 会取出它的所有键(请求编号)
-            raise ValueError("采样结果中的请求与调度计划不一致")
+        expected_ids = set()
         for item in plan.items:
             req = self._requests[item.request_id]
             if req.num_computed_tokens != item.start_pos:
                 raise RuntimeError(f"请求 {item.request_id} 的计算进度与计划不一致")
+
+            end_pos = item.start_pos+item.num_tokens
+            if plan.kind is BatchKind.DECODE or end_pos == req.prompt_len:
+                expected_ids.add(item.request_id)
+        
+        if (
+            set(sampled_tokens) != expected_ids
+        ):  # set(sampled_tokens) 会取出它的所有键(请求编号)
+            raise ValueError("采样结果中的请求与调度计划不一致")
+    
+
         finished_ids: list[str] = []
         for item in plan.items:
             req = self._requests[item.request_id]
             req.num_computed_tokens += item.num_tokens
-
-            next_token = sampled_tokens[item.request_id]
-            req.token_ids.append(next_token)
+            
+            if item.request_id in sampled_tokens:
+                req.token_ids.append(sampled_tokens[item.request_id])
 
             if req.num_generated_tokens >= req.max_new_tokens:
                 req.status = RequestStatus.FINISHED
@@ -309,6 +348,8 @@ class Scheduler:
                 req.finish_reason = "max_context_len"
                 self._active.remove(req.request_id)
                 finished_ids.append(req.request_id)
+
+
         for item in plan.items:
             req = self._requests[item.request_id]
             if req.status is RequestStatus.ACTIVE:
